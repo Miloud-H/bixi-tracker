@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { predictTrips, describe as describeDay } from "../public/js/weatherForecast.js";
+import { predictTrips, describe as describeDay, isSeasonClosed } from "../public/js/weatherForecast.js";
 
 // dow suit Date.getDay() : 0=dimanche ... 6=samedi.
 describe("predictTrips", () => {
@@ -58,5 +58,23 @@ describe("describe", () => {
     assert.equal(describeDay(9000, 0).emoji, "🙂");
     assert.equal(describeDay(5000, 0).emoji, "😐");
     assert.equal(describeDay(1000, 0).emoji, "🥶");
+  });
+});
+
+describe("isSeasonClosed", () => {
+  test("a handful of bikes in the feed (winter) means the season is closed", () => {
+    assert.equal(isSeasonClosed(6), true);
+    assert.equal(isSeasonClosed(0), true);
+  });
+
+  test("the depleted fleet of the mid-November withdrawal still counts as open", () => {
+    // ~300 bikes on the leanest late-November days of 2026, still worth a forecast.
+    assert.equal(isSeasonClosed(300), false);
+    assert.equal(isSeasonClosed(2200), false);
+  });
+
+  test("an unknown count never hides the forecast", () => {
+    assert.equal(isSeasonClosed(null), false);
+    assert.equal(isSeasonClosed(undefined), false);
   });
 });

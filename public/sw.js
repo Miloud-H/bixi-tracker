@@ -1,4 +1,4 @@
-const CACHE = 'bixi-v29';
+const CACHE = 'bixi-v30';
 const STATIC = [
   '/',
   '/index.html',

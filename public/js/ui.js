@@ -598,9 +598,14 @@ document.getElementById("watchHistoryResults")?.addEventListener("click", (e) =>
 
 // --- Prévision météo (estimation de trajets) ---
 
-export function renderRidingForecast(days) {
+export function renderRidingForecast(days, { seasonClosed = false } = {}) {
   const div = document.getElementById("forecastPanel");
   if (!div) return;
+
+  if (seasonClosed) {
+    div.innerHTML = `<div class="nearby-empty">❄️ Saison BIXI électrique terminée — les prévisions reviendront à la réouverture.</div>`;
+    return;
+  }
 
   if (!days || days.length === 0) {
     div.innerHTML = `<div class="nearby-empty">Prévision indisponible.</div>`;

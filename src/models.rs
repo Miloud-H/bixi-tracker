@@ -68,6 +68,10 @@ pub type InFlightBikes = Arc<RwLock<HashMap<String, InFlightEntry>>>;
 #[derive(Serialize)]
 pub struct ActiveStats {
     pub active_count: usize,
+    /// Bikes visible in the GBFS feed right now (seen in the last few polls).
+    /// ~2000+ in season, a handful in winter — lets the frontend tell that the
+    /// season is closed. `None` if the DB count failed (never blocks the route).
+    pub visible_count: Option<i64>,
     pub last_updated: String,
 }
 

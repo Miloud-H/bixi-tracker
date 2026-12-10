@@ -64,8 +64,19 @@ pub async fn get_trips(
 
 pub async fn get_active(State(state): State<AppState>) -> Json<ActiveStats> {
     let count = state.in_flight.read().map(|g| g.len()).unwrap_or(0);
+    // The tracker refreshes seen_at for every visible bike on each 15s poll,
+    // so a 5-minute window = "visible now", with slack for a missed poll.
+    let cutoff = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+    let visible_count = state.pool.get().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM bike_positions WHERE seen_at >= ?1",
+            [&cutoff],
+            |r| r.get(0),
+        ).ok()
+    });
     Json(ActiveStats {
         active_count: count,
+        visible_count,
         last_updated: Utc::now().to_rfc3339(),
     })
 }
@@ -117,7 +128,7 @@ pub async fn get_heatmap(
 
     let sql = if is_arrivals {
         "SELECT ROUND(end_lat, 3), ROUND(end_lon, 3),
-                CAST(strftime('%H', datetime(end_time, '-4 hours')) AS INTEGER),
+                mtl_hour(end_time),
                 COUNT(*) as volume
          FROM trips
          WHERE end_time >= ?1 AND end_time <= ?2
@@ -126,7 +137,7 @@ pub async fn get_heatmap(
          ORDER BY volume DESC"
     } else {
         "SELECT ROUND(start_lat, 3), ROUND(start_lon, 3),
-                CAST(strftime('%H', datetime(start_time, '-4 hours')) AS INTEGER),
+                mtl_hour(start_time),
                 COUNT(*) as volume
          FROM trips
          WHERE end_time >= ?1 AND end_time <= ?2
@@ -177,7 +188,7 @@ pub async fn get_flows(
 
     let mut stmt = conn.prepare(
         "SELECT start_lat, start_lon, end_lat, end_lon, distance,
-                CAST(strftime('%H', datetime(start_time, '-4 hours')) AS INTEGER) as hour,
+                mtl_hour(start_time) as hour,
                 (julianday(end_time) - julianday(start_time)) * 1440.0 as duration_min
          FROM trips
          WHERE end_time >= ?1 AND end_time <= ?2
@@ -267,7 +278,7 @@ pub async fn get_zone_imbalance(
     let mut stmt = conn.prepare(
         "SELECT start_lat, start_lon, end_lat, end_lon, hour FROM (
             SELECT start_lat, start_lon, end_lat, end_lon,
-                   CAST(strftime('%H', datetime(start_time, '-4 hours')) AS INTEGER) as hour
+                   mtl_hour(start_time) as hour
             FROM trips
          ) WHERE hour BETWEEN 6 AND 9 OR hour BETWEEN 15 AND 18",
     ).ctx("get_zone_imbalance: prepare")?;
@@ -509,7 +520,7 @@ pub async fn get_history(
     let conn = state.pool.get().ctx("get_history: pool")?;
 
     let sql = format!(
-        "SELECT strftime('%Y-%m-%d', datetime(end_time, '-4 hours')) as day, COUNT(*) as count
+        "SELECT strftime('%Y-%m-%d', mtl_local(end_time)) as day, COUNT(*) as count
          FROM trips
          WHERE end_time >= ?1{end_clause}{city_filter}
          GROUP BY day
@@ -718,7 +729,7 @@ mod tests {
     /// In-memory `AppState` for calling a route handler directly (no HTTP
     /// layer) — same `:memory:` + `max_size(1)` pattern as `db.rs`'s tests.
     fn memory_state() -> AppState {
-        let manager = r2d2_sqlite::SqliteConnectionManager::memory();
+        let manager = crate::db::with_sql_functions(r2d2_sqlite::SqliteConnectionManager::memory());
         let pool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
         crate::db::init_schema(&pool).unwrap();
         AppState {
@@ -744,6 +755,26 @@ mod tests {
     /// already was. A `to` value crafted to break out of that string literal
     /// (`' OR '1'='1`) would have turned the WHERE clause always-true,
     /// leaking trips well outside the requested date range.
+    /// `visible_count` is what the frontend uses to tell that the season is
+    /// closed: only bikes the tracker saw on recent polls may count.
+    #[tokio::test]
+    async fn get_active_counts_only_recently_seen_bikes_as_visible() {
+        let state = memory_state();
+        {
+            let conn = state.pool.get().unwrap();
+            let fresh = Utc::now().to_rfc3339();
+            let stale = (Utc::now() - Duration::hours(1)).to_rfc3339();
+            conn.execute(
+                "INSERT INTO bike_positions (bike_id, lat, lon, seen_at) VALUES ('B1', 45.5, -73.6, ?1), ('B2', 45.5, -73.6, ?2)",
+                [&fresh, &stale],
+            ).unwrap();
+        }
+
+        let Json(stats) = get_active(State(state)).await;
+
+        assert_eq!(stats.visible_count, Some(1));
+    }
+
     #[tokio::test]
     async fn get_history_to_param_is_bound_not_interpolated() {
         let state = memory_state();

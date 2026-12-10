@@ -13,7 +13,7 @@ import {
   TimelinePlayer,
 } from "./ui.js";
 import { setPendingWatch, clearPendingWatch, recordArrival, getHistory, clearHistory } from "./watchHistory.js";
-import { fetchRidingForecast } from "./weatherForecast.js";
+import { fetchRidingForecast, isSeasonClosed } from "./weatherForecast.js";
 
 const GBFS_STATIONS_URL  = "https://gbfs.velobixi.com/gbfs/en/station_information.json";
 const RELOAD_INTERVAL_MS = 30_000;
@@ -262,6 +262,11 @@ class App {
   // ne doit jamais faire échouer le reste de l'app si l'API est indisponible.
   async loadRidingForecast() {
     try {
+      const active = await fetchActive();
+      if (isSeasonClosed(active?.visible_count)) {
+        renderRidingForecast(null, { seasonClosed: true });
+        return;
+      }
       const days = await fetchRidingForecast();
       renderRidingForecast(days);
     } catch (e) {

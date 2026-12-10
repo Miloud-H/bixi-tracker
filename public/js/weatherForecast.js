@@ -51,6 +51,20 @@ const MODEL = {
 // donc une seule estimation "système" basée sur Montréal reste représentative.
 const MONTREAL = { lat: 45.5019, lon: -73.5674 };
 
+// En dessous de ce nombre de vélos visibles dans le flux, la saison est
+// fermée et une prévision de trajets n'a aucun sens (le modèle annonçait
+// encore ~2 000-5 000 trajets/j en décembre 2026, service fermé). Ordres de
+// grandeur 2026 : ~2 000+ en saison, ~300 au plus creux du retrait de la flotte
+// mi-novembre (encore utile d'afficher), une poignée en hiver. Basé sur le flux
+// réel plutôt que sur des dates : ouverture/fermeture changent chaque année.
+const SEASON_OPEN_MIN_BIKES = 50;
+
+// visibleCount inconnu (null/undefined, API en échec) -> on ne conclut pas
+// à la fermeture : mieux vaut une prévision de trop qu'un faux "fermé".
+export function isSeasonClosed(visibleCount) {
+  return Number.isFinite(visibleCount) && visibleCount < SEASON_OPEN_MIN_BIKES;
+}
+
 export function predictTrips(tempMean, precipSum, dow) {
   const raw = MODEL.intercept
     + MODEL.temp * tempMean

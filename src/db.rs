@@ -1,13 +1,45 @@
-use chrono::Utc;
+use chrono::{DateTime, Timelike, Utc};
+use chrono_tz::America::Montreal;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::Result;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, Result};
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
 pub fn init_pool(path: &str) -> Result<DbPool, r2d2::Error> {
-    let manager = SqliteConnectionManager::file(path);
-    Pool::new(manager)
+    Pool::new(with_sql_functions(SqliteConnectionManager::file(path)))
+}
+
+/// Registers our custom SQL functions on every connection the pool opens.
+/// Every pool (prod and tests) must go through this, or queries using
+/// `mtl_local()` fail with "no such function".
+pub fn with_sql_functions(manager: SqliteConnectionManager) -> SqliteConnectionManager {
+    manager.with_init(register_sql_functions)
+}
+
+/// `mtl_local(ts)`: RFC 3339 UTC timestamp -> Montréal local time as
+/// "YYYY-MM-DD HH:MM:SS" (usable by `strftime`/`date`), DST-aware via
+/// chrono-tz. SQLite has no time zones; the old `datetime(ts, '-4 hours')`
+/// assumed EDT all season, which shifted every November trip by one hour
+/// (EST starts on the first Sunday of November, BIXI runs until ~Dec 1).
+/// `mtl_hour(ts)`: same conversion, but returns just the local hour (0-23)
+/// as an integer — skips formatting a string that `strftime` would parse
+/// again. Matters on full-table scans (zone imbalance: ~2.5M rows, measured
+/// ~2.5s for `strftime('%H', mtl_local(..))` vs the old fixed offset).
+/// Both return NULL for an unparseable timestamp.
+fn register_sql_functions(conn: &mut Connection) -> Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("mtl_local", 1, flags, |ctx| {
+        let ts = ctx.get_raw(0).as_str().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+        Ok(DateTime::parse_from_rfc3339(ts).ok().map(|dt| {
+            dt.with_timezone(&Montreal).format("%Y-%m-%d %H:%M:%S").to_string()
+        }))
+    })?;
+    conn.create_scalar_function("mtl_hour", 1, flags, |ctx| {
+        let ts = ctx.get_raw(0).as_str().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+        Ok(DateTime::parse_from_rfc3339(ts).ok().map(|dt| dt.with_timezone(&Montreal).hour() as i64))
+    })
 }
 
 pub fn init_schema(pool: &DbPool) -> Result<()> {
@@ -98,10 +130,32 @@ mod tests {
     /// setup `.get()` and the cleanup function's internal `.get()` could
     /// silently land on two unrelated databases.
     fn memory_pool() -> DbPool {
-        let manager = SqliteConnectionManager::memory();
+        let manager = with_sql_functions(SqliteConnectionManager::memory());
         let pool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
         init_schema(&pool).unwrap();
         pool
+    }
+
+    #[test]
+    fn mtl_local_follows_dst_instead_of_a_fixed_offset() {
+        let pool = memory_pool();
+        let conn = pool.get().unwrap();
+        let local = |ts: &str| -> Option<String> {
+            conn.query_row("SELECT mtl_local(?1)", [ts], |r| r.get(0)).unwrap()
+        };
+        // Summer (EDT, UTC-4).
+        assert_eq!(local("2026-07-01T03:30:00.123456789+00:00").as_deref(), Some("2026-06-30 23:30:00"));
+        // November (EST, UTC-5): 23:30 on Nov 1 locally. The old fixed
+        // '-4 hours' put this trip at 00:30 on Nov 2 — wrong day and hour.
+        assert_eq!(local("2026-11-02T04:30:00+00:00").as_deref(), Some("2026-11-01 23:30:00"));
+        assert_eq!(local("not a timestamp"), None);
+
+        let hour = |ts: &str| -> Option<i64> {
+            conn.query_row("SELECT mtl_hour(?1)", [ts], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(hour("2026-07-01T03:30:00.123456789+00:00"), Some(23));
+        assert_eq!(hour("2026-11-02T04:30:00+00:00"), Some(23)); // old offset: 0
+        assert_eq!(hour("not a timestamp"), None);
     }
 
     #[test]
