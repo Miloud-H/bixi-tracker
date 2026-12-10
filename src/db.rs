@@ -77,7 +77,24 @@ pub fn init_schema(pool: &DbPool) -> Result<()> {
             created_at TEXT NOT NULL,
             UNIQUE(bike_id, endpoint)
         );
-        CREATE INDEX IF NOT EXISTS idx_push_bike_id ON push_subscriptions(bike_id);",
+        CREATE INDEX IF NOT EXISTS idx_push_bike_id ON push_subscriptions(bike_id);
+
+        -- Relocations the trip filter refuses (too long, too slow, too fast,
+        -- or made while the bike was unavailable) — analysis only, never shown
+        -- as trips. Lets trucks, long rentals and workshop runs be told apart.
+        CREATE TABLE IF NOT EXISTS rejected_moves (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            bike_id     TEXT NOT NULL,
+            start_time  TEXT NOT NULL,
+            start_lat   REAL NOT NULL,
+            start_lon   REAL NOT NULL,
+            end_time    TEXT NOT NULL,
+            end_lat     REAL NOT NULL,
+            end_lon     REAL NOT NULL,
+            distance    REAL NOT NULL,
+            reason      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rejected_end_time ON rejected_moves(end_time);",
     )?;
 
     Ok(())
@@ -162,7 +179,7 @@ mod tests {
     fn init_schema_creates_expected_tables() {
         let pool = memory_pool();
         let conn = pool.get().unwrap();
-        for table in ["trips", "bike_positions", "push_subscriptions"] {
+        for table in ["trips", "bike_positions", "push_subscriptions", "rejected_moves"] {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
                 [table],

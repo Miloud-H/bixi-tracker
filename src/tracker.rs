@@ -202,17 +202,86 @@ fn save_positions(pool: &DbPool, positions: &HashMap<String, BikeState>) {
     }
 }
 
-fn is_valid_trip(distance_m: f64, duration_secs: f64) -> bool {
-    if distance_m <= 100.0 || duration_secs <= 0.0 {
-        return false;
-    }
+// Speeds are straight-line, so a real ride is always faster than this. An
+// assisted BIXI tops out around 30 km/h on the road; 30+ as the crow flies is
+// a GPS jump or a truck (was 50 until 2026 — 2 268 trips of that season sat
+// between 30 and 50, 13% of them bouncing straight back to their origin).
+const MAX_TRIP_SPEED_KMH: f64 = 30.0;
 
-    if duration_secs > 7200.0 {
-        return false;
+// Rejected moves shorter than this aren't logged: below it, it's mostly GPS
+// jitter of a parked bike between two polls, not a real relocation.
+const MIN_LOGGED_MOVE_M: f64 = 300.0;
+
+#[derive(Debug, PartialEq)]
+enum Move {
+    Trip,
+    /// A real relocation the trip filter refuses — logged to `rejected_moves`
+    /// so trucks, long rentals and workshop runs can be told apart later.
+    Rejected(&'static str),
+    Ignored,
+}
+
+fn classify_move(distance_m: f64, duration_secs: f64) -> Move {
+    if distance_m <= 100.0 || duration_secs <= 0.0 {
+        return Move::Ignored;
     }
 
     let speed_kmh = (distance_m / duration_secs) * 3.6;
-    (3.0..50.0).contains(&speed_kmh)
+    let reason = if duration_secs > 7200.0 {
+        "too_long"
+    } else if speed_kmh < 3.0 {
+        "too_slow"
+    } else if speed_kmh >= MAX_TRIP_SPEED_KMH {
+        "too_fast"
+    } else {
+        return Move::Trip;
+    };
+
+    if distance_m < MIN_LOGGED_MOVE_M { Move::Ignored } else { Move::Rejected(reason) }
+}
+
+#[cfg(test)]
+fn is_valid_trip(distance_m: f64, duration_secs: f64) -> bool {
+    classify_move(distance_m, duration_secs) == Move::Trip
+}
+
+/// A relocation that did not become a trip. `start_time` is when the bike was
+/// last seen at its old spot; the end time is the poll that saw it elsewhere.
+struct RejectedMove {
+    bike_id:    String,
+    start_time: String,
+    start_lat:  f64,
+    start_lon:  f64,
+    end_lat:    f64,
+    end_lon:    f64,
+    distance:   f64,
+    reason:     &'static str,
+}
+
+fn insert_rejected_moves(pool: &DbPool, moves: &[RejectedMove], end_time: &str) {
+    if moves.is_empty() { return; }
+
+    let mut conn = match pool.get() {
+        Ok(c) => c,
+        Err(e) => { eprintln!("DB pool error inserting rejected moves: {e}"); return; }
+    };
+    let tx = match conn.transaction() {
+        Ok(t) => t,
+        Err(e) => { eprintln!("DB transaction error: {e}"); return; }
+    };
+    for m in moves {
+        if let Err(e) = tx.execute(
+            "INSERT INTO rejected_moves
+             (bike_id, start_time, start_lat, start_lon, end_time, end_lat, end_lon, distance, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![m.bike_id, m.start_time, m.start_lat, m.start_lon, end_time, m.end_lat, m.end_lon, m.distance, m.reason],
+        ) {
+            eprintln!("DB insert rejected move error: {e}");
+        }
+    }
+    if let Err(e) = tx.commit() {
+        eprintln!("DB commit error: {e}");
+    }
 }
 
 /// Result of one poll's worth of pure state transition (see `process_poll`).
@@ -220,7 +289,9 @@ struct PollOutcome {
     positions:      HashMap<String, BikeState>,
     disappeared_at: HashMap<String, DateTime<Utc>>,
     flight:         HashMap<String, InFlightEntry>,
+    held:           HashMap<String, BikeState>,
     detected_trips: Vec<(String, String, f64, f64, f64, f64, f64)>,
+    rejected_moves: Vec<RejectedMove>,
     just_returned:  Vec<ReturnedBike>,
 }
 
@@ -235,6 +306,11 @@ fn process_poll(
     mut positions: HashMap<String, BikeState>,
     mut disappeared_at: HashMap<String, DateTime<Utc>>,
     mut flight: HashMap<String, InFlightEntry>,
+    // Last available position of bikes the feed currently marks unavailable
+    // (disabled/reserved — workshop, staff transport). `positions` drops them
+    // so they never produce a trip; this keeps where they were, so a bike put
+    // back in service elsewhere is logged as a rejected "unavailable" move.
+    mut held: HashMap<String, BikeState>,
 ) -> PollOutcome {
     // A bike only counts as "confirmed present" if it's both available and
     // reporting a position we trust — otherwise a garbage-GPS bike would look
@@ -252,7 +328,16 @@ fn process_poll(
         .collect();
 
     let mut detected: Vec<(String, String, f64, f64, f64, f64, f64)> = Vec::new();
+    let mut rejected: Vec<RejectedMove> = Vec::new();
     let mut returned: Vec<String> = Vec::new();
+
+    let reject = |bike_id: &str, prev: &BikeState, lat: f64, lon: f64, distance: f64, reason| RejectedMove {
+        bike_id: bike_id.to_string(),
+        start_time: prev.timestamp.to_rfc3339(),
+        start_lat: prev.lat, start_lon: prev.lon,
+        end_lat: lat, end_lon: lon,
+        distance, reason,
+    };
 
     for bike in bikes {
         let (lat, lon) = normalize_coords(bike);
@@ -267,27 +352,37 @@ fn process_poll(
             let distance = Haversine::distance(p1, p2);
             let duration = (now - prev.timestamp).num_seconds() as f64;
 
-            if is_valid_trip(distance, duration) {
-                detected.push((
-                    bike.bike_id.clone(),
-                    prev.timestamp.to_rfc3339(),
-                    prev.lat, prev.lon,
-                    lat, lon,
-                    distance,
-                ));
-                returned.push(bike.bike_id.clone());
+            match classify_move(distance, duration) {
+                Move::Trip => {
+                    detected.push((
+                        bike.bike_id.clone(),
+                        prev.timestamp.to_rfc3339(),
+                        prev.lat, prev.lon,
+                        lat, lon,
+                        distance,
+                    ));
+                    returned.push(bike.bike_id.clone());
+                }
+                Move::Rejected(reason) => rejected.push(reject(&bike.bike_id, prev, lat, lon, distance, reason)),
+                Move::Ignored => {}
+            }
+        } else if bike.is_available() && let Some(was) = held.get(&bike.bike_id) {
+            let distance = Haversine::distance(point!(x: was.lon, y: was.lat), point!(x: lon, y: lat));
+            if distance >= MIN_LOGGED_MOVE_M {
+                rejected.push(reject(&bike.bike_id, was, lat, lon, distance, "unavailable"));
             }
         }
 
         disappeared_at.remove(&bike.bike_id);
 
         if bike.is_available() {
+            held.remove(&bike.bike_id);
             positions.insert(
                 bike.bike_id.clone(),
                 BikeState { lat, lon, timestamp: now },
             );
-        } else {
-            positions.remove(&bike.bike_id);
+        } else if let Some(prev) = positions.remove(&bike.bike_id) {
+            held.entry(bike.bike_id.clone()).or_insert(prev);
         }
     }
 
@@ -333,7 +428,7 @@ fn process_poll(
             && (now - *start).num_minutes() < IN_FLIGHT_TIMEOUT_MINS
     });
 
-    PollOutcome { positions, disappeared_at, flight, detected_trips: detected, just_returned }
+    PollOutcome { positions, disappeared_at, flight, held, detected_trips: detected, rejected_moves: rejected, just_returned }
 }
 
 pub async fn run(pool: DbPool, in_flight: InFlightBikes, vapid_key: Arc<ES256KeyPair>) {
@@ -348,6 +443,9 @@ pub async fn run(pool: DbPool, in_flight: InFlightBikes, vapid_key: Arc<ES256Key
     let mut positions = load_positions(&pool);
     let mut flight = load_in_flight();
     let mut disappeared_at: HashMap<String, DateTime<Utc>> = HashMap::new();
+    // In memory only: a restart forgets where unavailable bikes were, so a
+    // workshop/truck move spanning a restart just goes unlogged (no harm).
+    let mut held: HashMap<String, BikeState> = HashMap::new();
     let mut polls_since_cleanup = 0u32;
     const CLEANUP_EVERY_N_POLLS: u32 = 240; // ~1h avec un poll toutes les 15s
 
@@ -359,10 +457,11 @@ pub async fn run(pool: DbPool, in_flight: InFlightBikes, vapid_key: Arc<ES256Key
                 if let Ok(gbfs) = res.json::<GbfsResponse>().await {
                     let now = Utc::now();
 
-                    let outcome = process_poll(&gbfs.data.bikes, now, positions, disappeared_at, flight);
+                    let outcome = process_poll(&gbfs.data.bikes, now, positions, disappeared_at, flight, held);
                     positions = outcome.positions;
                     disappeared_at = outcome.disappeared_at;
                     flight = outcome.flight;
+                    held = outcome.held;
 
                     // Publish the finished snapshot for route handlers to read — the
                     // lock is only held for this cheap replace, not the computation above.
@@ -378,6 +477,7 @@ pub async fn run(pool: DbPool, in_flight: InFlightBikes, vapid_key: Arc<ES256Key
                     }
 
                     let new_trips = insert_trips(&pool, &outcome.detected_trips, &now.to_rfc3339());
+                    insert_rejected_moves(&pool, &outcome.rejected_moves, &now.to_rfc3339());
 
                     if new_trips > 0 {
                         println!(
@@ -445,8 +545,86 @@ mod tests {
     fn rejects_implausible_speed() {
         // Too slow to be riding (under 3 km/h) — likely a stationary GPS drift.
         assert!(!is_valid_trip(110.0, 600.0));
-        // Too fast for a bike (50+ km/h) — likely a GPS jump or vehicle transport.
+        // Too fast for a bike — likely a GPS jump or vehicle transport.
         assert!(!is_valid_trip(5000.0, 100.0));
+    }
+
+    #[test]
+    fn speed_cap_is_30_kmh_as_the_crow_flies() {
+        // 2.5 km in 6 min = 25 km/h: a fast e-bike ride, kept.
+        assert!(is_valid_trip(2500.0, 360.0));
+        // 3.5 km in 6 min = 35 km/h straight-line: no assisted BIXI does that.
+        // (Accepted until 2026, when the cap was 50 km/h.)
+        assert!(!is_valid_trip(3500.0, 360.0));
+    }
+
+    #[test]
+    fn classify_move_gives_the_rejection_reason() {
+        assert_eq!(classify_move(3000.0, 3.0 * 3600.0), Move::Rejected("too_long"));
+        assert_eq!(classify_move(1000.0, 1800.0), Move::Rejected("too_slow")); // 2 km/h
+        assert_eq!(classify_move(3500.0, 360.0), Move::Rejected("too_fast"));
+        assert_eq!(classify_move(1500.0, 300.0), Move::Trip);
+    }
+
+    #[test]
+    fn classify_move_ignores_short_rejected_moves_as_gps_jitter() {
+        // 150 m between two 15 s polls (36 km/h) is a parked bike's GPS
+        // wobbling, not a relocation worth logging.
+        assert_eq!(classify_move(150.0, 15.0), Move::Ignored);
+    }
+
+    #[test]
+    fn process_poll_logs_a_return_after_more_than_two_hours_as_rejected() {
+        let t0 = Utc::now();
+        let now = t0 + chrono::Duration::hours(3);
+        let mut positions = HashMap::new();
+        positions.insert("B1".to_string(), BikeState { lat: 45.500, lon: -73.600, timestamp: t0 });
+
+        // Back 2 km away, 3 h later: not a trip (> 2 h), but a real move.
+        let bikes = vec![mk_bike("B1", 45.518, -73.600)];
+        let outcome = process_poll(&bikes, now, positions, HashMap::new(), HashMap::new(), HashMap::new());
+
+        assert!(outcome.detected_trips.is_empty());
+        assert_eq!(outcome.rejected_moves.len(), 1);
+        assert_eq!(outcome.rejected_moves[0].reason, "too_long");
+    }
+
+    #[test]
+    fn process_poll_logs_a_bike_put_back_in_service_elsewhere() {
+        let t0 = Utc::now();
+        let mut positions = HashMap::new();
+        positions.insert("B1".to_string(), BikeState { lat: 45.500, lon: -73.600, timestamp: t0 });
+
+        // Poll 1: the feed marks it disabled where it stands (workshop pickup).
+        let mut disabled = mk_bike("B1", 45.500, -73.600);
+        disabled.is_disabled = 1;
+        let o1 = process_poll(&[disabled], t0 + chrono::Duration::minutes(1),
+                              positions, HashMap::new(), HashMap::new(), HashMap::new());
+        assert!(!o1.positions.contains_key("B1"), "an unavailable bike must never be able to produce a trip");
+        assert!(o1.held.contains_key("B1"));
+
+        // Poll 2, hours later: available again 3 km away.
+        let bikes = vec![mk_bike("B1", 45.527, -73.600)];
+        let o2 = process_poll(&bikes, t0 + chrono::Duration::hours(5),
+                              o1.positions, o1.disappeared_at, o1.flight, o1.held);
+
+        assert!(o2.detected_trips.is_empty());
+        assert_eq!(o2.rejected_moves.len(), 1);
+        assert_eq!(o2.rejected_moves[0].reason, "unavailable");
+        assert!(o2.held.is_empty(), "the bike is back in service, nothing left to hold");
+    }
+
+    #[test]
+    fn process_poll_does_not_log_a_bike_re_enabled_where_it_stood() {
+        let t0 = Utc::now();
+        let mut held = HashMap::new();
+        held.insert("B1".to_string(), BikeState { lat: 45.500, lon: -73.600, timestamp: t0 });
+
+        let bikes = vec![mk_bike("B1", 45.5005, -73.600)]; // ~55 m: same spot
+        let outcome = process_poll(&bikes, t0 + chrono::Duration::hours(1),
+                                   HashMap::new(), HashMap::new(), HashMap::new(), held);
+
+        assert!(outcome.rejected_moves.is_empty());
     }
 
     #[test]
@@ -481,7 +659,7 @@ mod tests {
         let now = Utc::now();
         let bikes = vec![mk_bike("B1", 45.5, -73.6)];
 
-        let outcome = process_poll(&bikes, now, HashMap::new(), HashMap::new(), HashMap::new());
+        let outcome = process_poll(&bikes, now, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
 
         assert!(outcome.flight.is_empty());
         assert!(outcome.disappeared_at.is_empty());
@@ -496,7 +674,7 @@ mod tests {
         let mut positions = HashMap::new();
         positions.insert("B1".to_string(), BikeState { lat: 45.5, lon: -73.6, timestamp: now });
 
-        let outcome = process_poll(&[], now, positions, HashMap::new(), HashMap::new());
+        let outcome = process_poll(&[], now, positions, HashMap::new(), HashMap::new(), HashMap::new());
 
         assert!(outcome.flight.is_empty(), "must not flight a bike the instant it disappears");
         assert!(outcome.disappeared_at.contains_key("B1"), "must still start tracking its absence");
@@ -512,7 +690,7 @@ mod tests {
         let mut disappeared_at = HashMap::new();
         disappeared_at.insert("B1".to_string(), t0);
 
-        let outcome = process_poll(&[], now, positions, disappeared_at, HashMap::new());
+        let outcome = process_poll(&[], now, positions, disappeared_at, HashMap::new(), HashMap::new());
 
         let entry = outcome.flight.get("B1").expect("must be flighted past the 45s debounce");
         assert_eq!(entry.0, t0, "departure time must be the first-absence time, not the current poll time");
@@ -529,7 +707,7 @@ mod tests {
         let mut disappeared_at = HashMap::new();
         disappeared_at.insert("B1".to_string(), t0);
 
-        let outcome = process_poll(&[], now, HashMap::new(), disappeared_at, flight);
+        let outcome = process_poll(&[], now, HashMap::new(), disappeared_at, flight, HashMap::new());
 
         assert!(outcome.flight.is_empty(), "a bike stuck in-flight past 120 min must be dropped, not left to linger forever");
     }
@@ -544,7 +722,7 @@ mod tests {
         let mut disappeared_at = HashMap::new();
         disappeared_at.insert("B1".to_string(), t0);
 
-        let outcome = process_poll(&[], now, HashMap::new(), disappeared_at, flight);
+        let outcome = process_poll(&[], now, HashMap::new(), disappeared_at, flight, HashMap::new());
 
         assert!(outcome.flight.contains_key("B1"));
     }
@@ -564,7 +742,7 @@ mod tests {
         // Reappears ~1km away — a plausible 10-minute ride (~6 km/h).
         let bikes = vec![mk_bike("B1", 45.509, -73.600)];
 
-        let outcome = process_poll(&bikes, now, positions, disappeared_at, flight);
+        let outcome = process_poll(&bikes, now, positions, disappeared_at, flight, HashMap::new());
 
         assert!(outcome.flight.is_empty(), "must clear the flight entry once the bike is back");
         assert_eq!(outcome.just_returned.len(), 1);
@@ -581,7 +759,7 @@ mod tests {
         let now = Utc::now();
         let bikes = vec![mk_bike("B1", 45.5, -73.6)];
 
-        let outcome = process_poll(&bikes, now, HashMap::new(), HashMap::new(), HashMap::new());
+        let outcome = process_poll(&bikes, now, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
 
         assert!(outcome.just_returned.is_empty());
     }
@@ -609,7 +787,7 @@ mod tests {
         // Reappears, but with garbage coordinates — outside is_valid_position's bounds.
         let bikes = vec![mk_bike("B1", 0.0, 0.0)];
 
-        let outcome = process_poll(&bikes, now, positions, disappeared_at, flight);
+        let outcome = process_poll(&bikes, now, positions, disappeared_at, flight, HashMap::new());
 
         assert!(outcome.flight.contains_key("B1"), "must stay in-flight — we have no real evidence it returned");
         assert!(outcome.just_returned.is_empty(), "must not fire a return notification off a stale position");
